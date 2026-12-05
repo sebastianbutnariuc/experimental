@@ -1,7 +1,7 @@
 // node --test mermaid-actions/test/core.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { register, run, parseClicks, parseStatus, nodeIdOf } from '../mermaid-actions.js';
+import { register, run, parseClicks, parseStatus, nodeIdOf, checkStatus } from '../mermaid-actions.js';
 
 const ctx = () => { const t = []; return { toasts: t, toast: m => t.push(m), doc: {}, root: {} }; };
 
@@ -51,4 +51,30 @@ test('nodeIdOf reads data-id (Pele) and flowchart-<id>-<n> (mermaid.js)', () => 
   const m = el({ id: 'flowchart-my-node-3' });
   assert.equal(nodeIdOf(el({}, m)).id, 'my-node');
   assert.equal(nodeIdOf(el({})), null);
+});
+
+const fakeFetch = (body, { status = 200, headers = {} } = {}) => async () => ({
+  ok: status < 400, status, json: async () => body,
+  headers: { get: k => headers[k.toLowerCase()] ?? null },
+});
+const gh = new URLSearchParams('repo=o/r&branch=main');
+
+test('github-run maps the latest run to a state', async () => {
+  const run = r => fakeFetch({ workflow_runs: r ? [r] : [] });
+  const check = f => checkStatus({ source: 'github-run', params: gh }, { fetch: f });
+  assert.equal(await check(run({ status: 'completed', conclusion: 'success' })), 'ok');
+  assert.equal(await check(run({ status: 'completed', conclusion: 'failure' })), 'fail');
+  assert.equal(await check(run({ status: 'in_progress', conclusion: null })), 'pending');
+  assert.equal(await check(run(null)), null);
+});
+
+test('github-run reports the rate-limit reset', async () => {
+  const f = fakeFetch({}, { status: 403, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1000' } });
+  await assert.rejects(checkStatus({ source: 'github-run', params: gh }, { fetch: f }), e => e.retryAt === 1_000_000);
+});
+
+test('http: reachable → ok, network error → fail', async () => {
+  const p = new URLSearchParams('url=https://example.com');
+  assert.equal(await checkStatus({ source: 'http', params: p }, { fetch: async () => ({}) }), 'ok');
+  assert.equal(await checkStatus({ source: 'http', params: p }, { fetch: async () => { throw new TypeError('x'); } }), 'fail');
 });

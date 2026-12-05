@@ -22,6 +22,20 @@ const MermaidActions = (() => {
  */
 
 const registry = new Map();
+const sources = new Map();
+
+function registerSource(name, fn) {
+  if (!/^[a-z][\w-]*$/i.test(name)) throw new TypeError(`Invalid source name: ${name}`);
+  if (typeof fn !== 'function') throw new TypeError(`Source ${name} must be a function`);
+  sources.set(name, fn);
+}
+
+/** One check for a parseStatus() entry; env = { fetch, signal }. */
+function checkStatus(decl, env) {
+  const fn = sources.get(decl.source);
+  if (!fn) return Promise.reject(new Error(`Unknown status source: ${decl.source}`));
+  return fn(decl.params, env);
+}
 
 function register(name, fn) {
   if (!/^[a-z][\w-]*$/i.test(name)) throw new TypeError(`Invalid action name: ${name}`);
@@ -131,6 +145,42 @@ function parseStatus(source) {
   return out;
 }
 
+// Latest workflow run: queued / in progress → pending, success → ok, other conclusions → fail.
+registerSource('github-run', async (p, { fetch, signal }) => {
+  const repo = p.get('repo') ?? '';
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error(`Invalid repo: ${repo}`);
+  const q = new URLSearchParams({ per_page: '1' });
+  if (p.get('branch')) q.set('branch', p.get('branch'));
+  const wf = p.get('workflow');
+  const path = wf ? `actions/workflows/${encodeURIComponent(wf)}/runs` : 'actions/runs';
+  const res = await fetch(`https://api.github.com/repos/${repo}/${path}?${q}`, {
+    signal, headers: { Accept: 'application/vnd.github+json' },
+  });
+  if (!res.ok) {
+    const err = new Error(`GitHub API ${res.status}`);
+    const reset = res.headers.get('x-ratelimit-reset');
+    if (res.headers.get('x-ratelimit-remaining') === '0' && reset) err.retryAt = Number(reset) * 1000;
+    throw err;
+  }
+  const run = (await res.json()).workflow_runs?.[0];
+  if (!run) return null;
+  if (run.status !== 'completed') return 'pending';
+  return run.conclusion === 'success' ? 'ok' : 'fail';
+});
+
+// Reachability only: without CORS headers on the target, the browser hides the status code.
+registerSource('http', async (p, { fetch, signal }) => {
+  const url = new URL(p.get('url') ?? '');
+  if (url.protocol !== 'https:') throw new Error(`Only https:// URLs: ${url}`);
+  try {
+    await fetch(url, { mode: 'no-cors', cache: 'no-store', signal });
+    return 'ok';
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return 'fail';
+  }
+});
+
 /**
  * Pele puts the Mermaid id in `data-id`; mermaid.js 10 names nodes `flowchart-<id>-<n>`. A renderer
  * with another convention is supported by extending this function, not by a lookup in a host.
@@ -177,7 +227,7 @@ function toaster(el, ms = 4000) {
   };
 }
 
-return { register, run, mount, parseClicks, parseStatus, nodeIdOf, decorate, watch, toaster };
+return { register, run, mount, parseClicks, parseStatus, nodeIdOf, decorate, watch, toaster, registerSource, checkStatus };
 })();
 // Obsidian host. Pele drops `action:` links, so the nodes are not links in the rendered diagram.
 // Instead we read the `click` lines from the note's own Markdown source and run the action when the
