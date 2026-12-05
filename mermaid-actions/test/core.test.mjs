@@ -1,7 +1,7 @@
 // node --test mermaid-actions/test/core.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { register, run, parseClicks, parseStatus, nodeIdOf, checkStatus } from '../mermaid-actions.js';
+import { register, run, parseClicks, parseStatus, nodeIdOf, checkStatus, pollStatus } from '../mermaid-actions.js';
 
 const ctx = () => { const t = []; return { toasts: t, toast: m => t.push(m), doc: {}, root: {} }; };
 
@@ -65,12 +65,57 @@ test('github-run maps the latest run to a state', async () => {
   assert.equal(await check(run({ status: 'completed', conclusion: 'success' })), 'ok');
   assert.equal(await check(run({ status: 'completed', conclusion: 'failure' })), 'fail');
   assert.equal(await check(run({ status: 'in_progress', conclusion: null })), 'pending');
-  assert.equal(await check(run(null)), null);
+  assert.equal(await check(run(null)), 'none');
 });
 
 test('github-run reports the rate-limit reset', async () => {
   const f = fakeFetch({}, { status: 403, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1000' } });
   await assert.rejects(checkStatus({ source: 'github-run', params: gh }, { fetch: f }), e => e.retryAt === 1_000_000);
+});
+
+test('github-run honours retry-after on 429 and secondary 403 limits', async () => {
+  for (const status of [429, 403]) {
+    const f = fakeFetch({}, { status, headers: { 'retry-after': '60' } });
+    const before = Date.now();
+    await assert.rejects(checkStatus({ source: 'github-run', params: gh }, { fetch: f }),
+      e => e.retryAt >= before + 60_000 && e.retryAt <= Date.now() + 60_000);
+  }
+});
+
+// A stand-in for the DOM: one element per node id, with the classes pollStatus sets.
+const fakeDiagram = ids => {
+  globalThis.MutationObserver ??= class { observe() {} disconnect() {} };
+  const classes = Object.fromEntries(ids.map(id => [id, new Set()]));
+  const els = ids.map(id => ({
+    nodeType: 1, id: '', parentElement: null, getAttribute: k => (k === 'data-id' ? id : null),
+    classList: { toggle: (c, on) => (on ? classes[id].add(c) : classes[id].delete(c)) },
+  }));
+  const doc = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  return { root: { ownerDocument: doc, querySelectorAll: () => els }, classes };
+};
+const settle = () => new Promise(r => setTimeout(r, 0));
+
+test('pollStatus sends one request per source + params', async () => {
+  const { root } = fakeDiagram(['a', 'b', 'c']);
+  let calls = 0;
+  const fetch = async () => { calls++; return { ok: true, status: 200, json: async () => ({ workflow_runs: [] }), headers: { get: () => null } }; };
+  const p = pollStatus(root, parseStatus('%% status a github-run?repo=o/r\n%% status b github-run?repo=o/r\n%% status c github-run?repo=o/x'), { fetch });
+  await settle();
+  p.stop();
+  assert.equal(calls, 2);
+});
+
+test('pollStatus marks no runs as none and a failed check as unknown', async () => {
+  const { root, classes } = fakeDiagram(['a', 'b']);
+  const fetch = async url => {
+    if (url.includes('/o/down/')) throw new TypeError('network');
+    return { ok: true, status: 200, json: async () => ({ workflow_runs: [] }), headers: { get: () => null } };
+  };
+  const p = pollStatus(root, parseStatus('%% status a github-run?repo=o/r\n%% status b github-run?repo=o/down'), { fetch });
+  await settle();
+  p.stop();
+  assert.deepEqual([...classes.a], ['status-none']);
+  assert.deepEqual([...classes.b], ['status-unknown']);
 });
 
 test('http: reachable → ok, network error → fail', async () => {
